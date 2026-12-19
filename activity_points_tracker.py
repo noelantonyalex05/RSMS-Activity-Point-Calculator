@@ -96,15 +96,15 @@ MAX_RELOGIN_ATTEMPTS_PER_COMBO = 3  # fresh-login retries before a stuck combo i
 # uses its own patched Firefox build - so it's only picked automatically
 # when Firefox is installed AND that build is already downloaded (see
 # select_browser for when the script downloads a build itself).
+#
+# The order here is the fallback order, tried after the computer's default
+# browser; Playwright's bundled Chromium is always the last resort.
 BROWSERS = {
     "chrome": {"name": "Google Chrome", "engine": "chromium", "launch": {"channel": "chrome"}},
     "firefox": {"name": "Firefox", "engine": "firefox", "launch": {}},
     "edge": {"name": "Microsoft Edge", "engine": "chromium", "launch": {"channel": "msedge"}},
     "chromium": {"name": "Playwright's bundled Chromium", "engine": "chromium", "launch": {}},
 }
-# Tried in this order after the computer's default browser (if supported).
-# Playwright's bundled Chromium is always the last resort.
-BROWSER_FALLBACK_ORDER = ["chrome", "firefox", "edge", "chromium"]
 
 # Keyword -> bucket name, matched case-insensitively against the table's
 # own "Category" column value (e.g. "Professional and Co-curricular").
@@ -163,26 +163,28 @@ COLUMN_ALIASES = {
     ],
 }
 
+# Some headers embed the student's own class code, e.g.
+# "MOOC with final exam ... certificate in the class 2026S7CU". That suffix
+# is stripped from both the aliases and scraped headers, so the aliases
+# work for every class.
+_CLASS_SUFFIX_RE = re.compile(r"\s+in\s+the\s+class\s+\S+\s*$", re.IGNORECASE)
+
+
+def _strip_class_suffix(name):
+    return _CLASS_SUFFIX_RE.sub("", name)
+
+
 _VARIANT_TO_CANONICAL = {
-    variant: canonical
+    _strip_class_suffix(variant): canonical
     for canonical, variants in COLUMN_ALIASES.items()
     for variant in variants
 }
 
 
-# Some headers embed the student's own class code, e.g.
-# "MOOC with final exam ... certificate in the class 2026S7CU". That suffix
-# is stripped before alias lookup so the aliases work for every class.
-_CLASS_SUFFIX_RE = re.compile(r"\s+in\s+the\s+class\s+\S+\s*$", re.IGNORECASE)
-
-
 def canonical_field_name(name):
     """Map a scraped column header to its canonical name, if it's a known
     alias. Unknown headers pass through unchanged."""
-    if name in _VARIANT_TO_CANONICAL:
-        return _VARIANT_TO_CANONICAL[name]
-    stripped = _CLASS_SUFFIX_RE.sub("", name)
-    return _VARIANT_TO_CANONICAL.get(stripped, name)
+    return _VARIANT_TO_CANONICAL.get(_strip_class_suffix(name), name)
 
 
 def merge_field(row_dict, name, value):
@@ -727,39 +729,32 @@ def install_playwright_browser(engine):
         return False
 
 
-def browser_candidates(p, requested=None):
+def browser_candidates(requested=None):
     """Browsers to try, in order. An explicitly requested browser is the
-    only candidate. Otherwise: the default browser first, then the
-    fallback order. Firefox is left out unless it's installed on the
-    computer AND Playwright's Firefox build is already downloaded - a new
-    user shouldn't have to sit through that download when Chrome or Edge
-    is right there."""
+    only candidate. Otherwise: the default browser first, then the order
+    of BROWSERS, with Firefox left out unless it's installed on the
+    computer. (Whether Playwright's Firefox build is downloaded is checked
+    in select_browser, like for any browser that needs a download.)"""
     if requested:
         return [requested]
-    order = []
-    default = detect_default_browser()
-    if default:
-        order.append(default)
-    for key in BROWSER_FALLBACK_ORDER:
-        if key not in order:
-            order.append(key)
-    if not (firefox_installed() and playwright_build_installed(p, "firefox")):
-        order = [k for k in order if k != "firefox"]
-    return order
+    ordered = dict.fromkeys(k for k in (detect_default_browser(), *BROWSERS) if k)
+    return [k for k in ordered if k != "firefox" or firefox_installed()]
 
 
 def select_browser(p, requested=None):
-    """Pick the browser to use for this run by test-launching each
-    candidate (headless, closed straight away) until one starts, and
-    return its key in BROWSERS.
+    """Open the visible login browser with the first candidate that
+    starts. Returns (key in BROWSERS, the launched browser); the key is
+    reused for the background browser and any later relogins.
 
-    A browser Playwright has to download is only downloaded when it's the
-    last option left - i.e. explicitly requested with --browser, or the
-    bundled-Chromium fallback when no installed browser works - so the
-    script fixes that itself instead of stopping with instructions.
+    A browser Playwright has to download is skipped if it isn't
+    downloaded yet, unless it's the last option left - i.e. explicitly
+    requested with --browser, or the bundled-Chromium fallback when no
+    installed browser works - in which case the script downloads it
+    itself instead of stopping with instructions. A new user shouldn't
+    have to sit through a download when Chrome or Edge is right there.
     Raises SystemExit if nothing can be started even then."""
     failures = []
-    candidates = browser_candidates(p, requested)
+    candidates = browser_candidates(requested)
     for idx, key in enumerate(candidates):
         engine = BROWSERS[key]["engine"]
         if needs_playwright_download(key) and not playwright_build_installed(p, engine):
@@ -768,11 +763,10 @@ def select_browser(p, requested=None):
                 failures.append((key, "Playwright's copy isn't downloaded"))
                 continue
         try:
-            launch_browser(p, key, headless=True).close()
-            return key
+            return key, launch_browser(p, key, headless=False)
         except Exception as e:
-            first_line = str(e).strip().splitlines()[0] if str(e).strip() else repr(e)
-            failures.append((key, first_line))
+            msg = str(e).strip()
+            failures.append((key, msg.splitlines()[0] if msg else repr(e)))
 
     lines = [f"  - {BROWSERS[k]['name']}: {msg}" for k, msg in failures]
     hint = ("Run again without --browser to let the script pick an "
@@ -862,10 +856,12 @@ def scrape_one_combo(page, form_url, class_val, cat_val):
     return header_cells, scraped
 
 
-def login_and_open_form(p, browser_key):
-    """Launches a visible browser (the one picked by select_browser), waits for the user to log in manually
-    with Google. Once Home.asp is reached, closes the visible browser window,
-    switches to a headless browser running in the background using the saved
+def login_and_open_form(p, browser_key, login_browser=None):
+    """Uses `login_browser` (the visible browser select_browser already
+    opened) or launches a fresh visible one of `browser_key`, and waits
+    for the user to log in manually with Google. Once Home.asp is
+    reached, closes the visible browser window, switches to a headless
+    browser of the same kind running in the background using the saved
     session cookies, opens the Activity Point Form, and confirms both
     dropdowns are populated. Returns everything needed to (re)start
     scraping: (browser, context, page, form_url, student_name,
@@ -875,7 +871,7 @@ def login_and_open_form(p, browser_key):
     glitch where a combo's dropdowns stop populating - closing the
     browser and logging in fresh is, per the site's usual behavior, what
     clears it."""
-    browser = launch_browser(p, browser_key, headless=False)
+    browser = login_browser or launch_browser(p, browser_key, headless=False)
     try:
         context = browser.new_context()
         page = context.new_page()
@@ -940,15 +936,19 @@ def login_and_open_form(p, browser_key):
         raise
 
 
-def login_and_open_form_with_retry(p, browser_key, attempts=2):
+def login_and_open_form_with_retry(p, browser_key, login_browser=None, attempts=2):
     """Same as login_and_open_form, but if the dropdowns still don't
     populate right after a completely fresh login (rare, but possible if
     the portal itself is down rather than just this session), tries
-    logging in again a couple of times before giving up for good."""
+    logging in again a couple of times before giving up for good.
+    `login_browser`, if given, is used for the first attempt only."""
     last_error = None
     for attempt in range(1, attempts + 1):
         try:
-            return login_and_open_form(p, browser_key)
+            # login_and_open_form closes the visible browser either way,
+            # so only the first attempt can use the one passed in.
+            browser, login_browser = login_browser, None
+            return login_and_open_form(p, browser_key, browser)
         except DropdownNotPopulatedError as e:
             last_error = e
             print(f">>> Form dropdowns still empty right after a fresh "
@@ -985,11 +985,12 @@ def main():
     skipped_rows = []
 
     with sync_playwright() as p:
-        browser_key = select_browser(p, args.browser)
+        browser_key, login_browser = select_browser(p, args.browser)
         print(f">>> Using {BROWSERS[browser_key]['name']}.")
 
         (browser, context, page, form_url, student_name,
-         class_options, category_options) = login_and_open_form_with_retry(p, browser_key)
+         class_options, category_options) = login_and_open_form_with_retry(
+            p, browser_key, login_browser)
 
         output_path = resolve_output_path(build_output_filename(student_name))
 
@@ -1006,7 +1007,6 @@ def main():
             last_error = None
             header_cells = None
             scraped_rows = None
-            dropdown_failure = False
 
             for attempt in range(1, MAX_RETRIES_PER_COMBO + 1):
                 try:
@@ -1014,28 +1014,28 @@ def main():
                         page, form_url, class_val, cat_val
                     )
                     last_error = None
-                    dropdown_failure = False
                     break
                 except DropdownNotPopulatedError as e:
                     # Retrying in the same session doesn't help with this
                     # one - only a fresh login does - so stop here.
                     last_error = e
-                    dropdown_failure = True
                     print(f"  [{i + 1}/{len(combos)}] class={class_label} "
                           f"category={cat_label} -> dropdown didn't populate: {e}")
                     break
                 except Exception as e:
                     last_error = e
-                    dropdown_failure = False
                     print(f"  [{i + 1}/{len(combos)}] class={class_label} "
                           f"category={cat_label} -> attempt {attempt} failed: {e}")
                     time.sleep(1.5)
 
+            dropdown_failure = isinstance(last_error, DropdownNotPopulatedError)
+
             # Empty dropdowns are the known RSMS session glitch - closing
-            # the browser and logging back in usually clears it. Retry the SAME combo afterwards rather than
-            # skipping it, up to a small cap so a combo that's genuinely
-            # broken (not a session issue) doesn't loop forever.
-            if (dropdown_failure and last_error is not None
+            # the browser and logging back in usually clears it. Retry the
+            # SAME combo afterwards rather than skipping it, up to a small
+            # cap so a combo that's genuinely broken (not a session issue)
+            # doesn't loop forever.
+            if (dropdown_failure
                     and relogin_attempts_this_combo < MAX_RELOGIN_ATTEMPTS_PER_COMBO):
                 relogin_attempts_this_combo += 1
                 print(f">>> Dropdowns came back empty on class={class_label}, "
@@ -1069,16 +1069,13 @@ def main():
             relogin_attempts_this_combo = 0  # moving on, one way or another
 
             if last_error is not None:
-                reason = str(last_error)
-                if dropdown_failure:
-                    reason += (f" (persisted through "
-                               f"{MAX_RELOGIN_ATTEMPTS_PER_COMBO} relogin attempt(s))")
-                    tried = f"{MAX_RELOGIN_ATTEMPTS_PER_COMBO} relogin(s)"
-                else:
-                    tried = f"{MAX_RETRIES_PER_COMBO} attempt(s)"
+                tried = (f"{MAX_RELOGIN_ATTEMPTS_PER_COMBO} relogin attempt(s)"
+                         if dropdown_failure else
+                         f"{MAX_RETRIES_PER_COMBO} attempt(s)")
                 print(f"  [{i + 1}/{len(combos)}] SKIPPING class={class_label} "
                       f"category={cat_label} after {tried}")
-                skipped_rows.append([class_label, cat_label, reason])
+                skipped_rows.append([class_label, cat_label,
+                                     f"{last_error} (after {tried})"])
                 write_skipped_sheet(wb, skipped_rows)
                 output_path = save_workbook(wb, output_path)
                 i += 1
