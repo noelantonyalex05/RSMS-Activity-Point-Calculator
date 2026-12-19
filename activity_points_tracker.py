@@ -69,12 +69,15 @@ from playwright.sync_api import sync_playwright
 LOGIN_URL = "https://rajagiritech.ac.in/stud/KTU/Student/studentlogin/login.php"
 # Base/fallback output filename. At runtime this is personalized with the
 # logged-in student's name (see build_output_filename), e.g.
-# "activity_points_JOHN_DOE.xlsx". This constant is only used as-is if the
+# "JOHN_DOE.xlsx". This constant is only used as-is if the
 # student's name can't be found on Home.asp.
 OUTPUT_FILE = "activity_points.xlsx"
 DELAY_SECONDS = 1.0            # pause between combinations, be polite to the server
 OPTIONS_WAIT_TIMEOUT = 15      # seconds to wait for a <select>'s options to populate
-MAX_RETRIES_PER_COMBO = 1      # attempts before a combo is logged to Skipped
+# Attempts per combo for ordinary errors (timeouts, a missing button, ...)
+# before it's logged to Skipped. Empty dropdowns are NOT retried this way -
+# reloading doesn't clear that glitch - they go straight to a fresh login.
+MAX_RETRIES_PER_COMBO = 2
 MAX_RELOGIN_ATTEMPTS_PER_COMBO = 3  # fresh-login retries before a stuck combo is skipped
 
 # Keyword -> bucket name, matched case-insensitively against the table's
@@ -113,7 +116,7 @@ COLUMN_ALIASES = {
         'Certificate/Letter from authorities (File Size<500kb)',
         'Certificate (File Size<500kb)',
         'Certificate/ Documentary evidence (File Size<500kb)',
-        'MOOC with final exam and assessment certificate in the class 2026S7CU',
+        'MOOC with final exam and assessment certificate',
         'Certificate/Letter from Authorities/Documentary evidence (File Size<500kb)',
         'Documentary evidence and photo of product if any (File Size<500kb)',
         'Documentary evidence (File Size<500kb)',
@@ -128,7 +131,7 @@ COLUMN_ALIASES = {
         'StartUp Company (Registered Legally)',
         'Nameof company',
         'Awarding agency',
-        'Leadership and Management - Society/Association/Club in the class 2026S7CU',
+        'Leadership and Management - Society/Association/Club',
         'Club activities',
         'Name of professional society/ Association name/Name of Club etc.',
     ],
@@ -141,10 +144,19 @@ _VARIANT_TO_CANONICAL = {
 }
 
 
+# Some headers embed the student's own class code, e.g.
+# "MOOC with final exam ... certificate in the class 2026S7CU". That suffix
+# is stripped before alias lookup so the aliases work for every class.
+_CLASS_SUFFIX_RE = re.compile(r"\s+in\s+the\s+class\s+\S+\s*$", re.IGNORECASE)
+
+
 def canonical_field_name(name):
     """Map a scraped column header to its canonical name, if it's a known
     alias. Unknown headers pass through unchanged."""
-    return _VARIANT_TO_CANONICAL.get(name, name)
+    if name in _VARIANT_TO_CANONICAL:
+        return _VARIANT_TO_CANONICAL[name]
+    stripped = _CLASS_SUFFIX_RE.sub("", name)
+    return _VARIANT_TO_CANONICAL.get(stripped, name)
 
 
 def merge_field(row_dict, name, value):
@@ -261,21 +273,23 @@ def to_number(value):
 
 
 def find_points_value(row_dict):
-    """Sum any field whose name contains 'point' or 'rating' (excluding
-    the 'Point Status' text field) - this is where the numeric point
-    value lives, under whatever name that category's table uses for it."""
-    total = 0.0
-    found_any = False
-    for name, value in row_dict.items():
-        name_l = name.lower()
-        if name_l == "point status":
-            continue
-        if "point" in name_l or "rating" in name_l:
+    """Return the row's numeric point value, under whatever name that
+    category's table uses for it.
+
+    Exactly ONE field is used, so a table that has both a points column
+    and a rating column never gets counted twice. A field whose name
+    contains 'point' (other than the 'Point Status' text field) is
+    preferred; a 'rating' field (e.g. "Rating By Faculty") is only used
+    as a fallback when no points field holds a number."""
+    for keyword in ("point", "rating"):
+        for name, value in row_dict.items():
+            name_l = name.lower()
+            if name_l == "point status" or keyword not in name_l:
+                continue
             n = to_number(value)
             if n is not None:
-                total += n
-                found_any = True
-    return total if found_any else 0.0
+                return n
+    return 0.0
 
 
 def find_rejection_reason(row_dict):
@@ -795,12 +809,13 @@ def main():
                     dropdown_failure = False
                     break
                 except DropdownNotPopulatedError as e:
+                    # Retrying in the same session doesn't help with this
+                    # one - only a fresh login does - so stop here.
                     last_error = e
                     dropdown_failure = True
                     print(f"  [{i + 1}/{len(combos)}] class={class_label} "
-                          f"category={cat_label} -> attempt {attempt} failed "
-                          f"(dropdown didn't populate): {e}")
-                    time.sleep(1.5)
+                          f"category={cat_label} -> dropdown didn't populate: {e}")
+                    break
                 except Exception as e:
                     last_error = e
                     dropdown_failure = False
@@ -808,16 +823,15 @@ def main():
                           f"category={cat_label} -> attempt {attempt} failed: {e}")
                     time.sleep(1.5)
 
-            # Empty dropdowns after every retry is the known RSMS session
-            # glitch - closing the browser and logging back in usually
-            # clears it. Retry the SAME combo afterwards rather than
+            # Empty dropdowns are the known RSMS session glitch - closing
+            # the browser and logging back in usually clears it. Retry the SAME combo afterwards rather than
             # skipping it, up to a small cap so a combo that's genuinely
             # broken (not a session issue) doesn't loop forever.
             if (dropdown_failure and last_error is not None
                     and relogin_attempts_this_combo < MAX_RELOGIN_ATTEMPTS_PER_COMBO):
                 relogin_attempts_this_combo += 1
-                print(f">>> Dropdowns came back empty after {MAX_RETRIES_PER_COMBO} "
-                      f"attempts on class={class_label}, category={cat_label}. "
+                print(f">>> Dropdowns came back empty on class={class_label}, "
+                      f"category={cat_label}. "
                       f"This is the known RSMS session glitch - closing the "
                       f"browser and logging in again "
                       f"(relogin {relogin_attempts_this_combo}/"
@@ -828,7 +842,16 @@ def main():
                     pass
 
                 (browser, context, page, form_url, _,
-                 class_options, category_options) = login_and_open_form_with_retry(p)
+                 new_class_options, new_category_options) = login_and_open_form_with_retry(p)
+
+                # The combo list is fixed at the start of the run so that
+                # resuming never skips or repeats a combo. Just flag it if
+                # the portal now offers different options than it did then.
+                if (new_class_options != class_options
+                        or new_category_options != category_options):
+                    print(">>> Warning: the form's Class Code / Category "
+                          "options changed after logging in again. "
+                          "Continuing with the original list of combinations.")
 
                 print(f">>> Logged back in. Resuming from class={class_label}, "
                       f"category={cat_label}...")
@@ -841,8 +864,11 @@ def main():
                 if dropdown_failure:
                     reason += (f" (persisted through "
                                f"{MAX_RELOGIN_ATTEMPTS_PER_COMBO} relogin attempt(s))")
+                    tried = f"{MAX_RELOGIN_ATTEMPTS_PER_COMBO} relogin(s)"
+                else:
+                    tried = f"{MAX_RETRIES_PER_COMBO} attempt(s)"
                 print(f"  [{i + 1}/{len(combos)}] SKIPPING class={class_label} "
-                      f"category={cat_label} after {MAX_RETRIES_PER_COMBO} attempts")
+                      f"category={cat_label} after {tried}")
                 skipped_rows.append([class_label, cat_label, reason])
                 write_skipped_sheet(wb, skipped_rows)
                 output_path = save_workbook(wb, output_path)
