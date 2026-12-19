@@ -14,7 +14,9 @@ script does that for you and builds a formatted report.
 
 ## What it does
 
-1. Opens a real Chrome window and takes you to the RSMS login page.
+1. Opens a browser window (normally the Chrome or Edge already on your
+   computer, see [Choosing a browser](#choosing-a-browser)) and takes you
+   to the RSMS login page.
 2. Waits for you to log in with Google yourself (this can't and shouldn't
    be automated — no credentials are stored or entered by the script).
 3. Once you land on the student home page, it reads your name off it
@@ -81,8 +83,12 @@ Requires Python 3.8+.
 
 ```
 python -m pip install playwright openpyxl
-python -m playwright install chromium
 ```
+
+That's it: no separate browser download is needed. The script uses the
+Google Chrome or Microsoft Edge already on your computer (Edge comes with
+every Windows PC). If neither works, it downloads a browser for you
+automatically the first time.
 
 ## Usage
 
@@ -90,12 +96,62 @@ python -m playwright install chromium
 python activity_points_tracker.py
 ```
 
-- A Chrome window opens to the RSMS login page — log in with Google.
+- The console says which browser it picked, and a window of it opens to
+  the RSMS login page — log in with Google.
 - The script waits (no timeout) until you reach the student home page,
   closes the browser window, and takes over in the background automatically.
 - Progress prints to the console as it works through each combination.
 - When it finishes (or if you stop it early), open the generated
   `<Your Name>.xlsx` — the Summary tab is first.
+
+### Choosing a browser
+
+By default the script picks a browser for you, and the console says
+which one it used:
+
+1. Your computer's **default browser**, if it's Chrome, Edge or (see
+   below) Firefox. This is detected on Windows and Linux; macOS skips
+   this step.
+2. Otherwise the first of **Chrome → Firefox → Edge** that starts.
+3. If none of those works, Playwright's own **Chromium**, downloaded
+   automatically the first time.
+
+To pick one yourself, pass `--browser`:
+
+```
+python activity_points_tracker.py --browser firefox
+```
+
+Options: `chrome`, `edge`, `firefox`, `chromium`.
+
+**About Firefox:** Playwright can use the Chrome or Edge on your computer,
+but not your own Firefox; for Firefox it always runs its own copy (about
+100 MB). So Firefox is only picked automatically if you've already
+downloaded that copy. Run with `--browser firefox` once and the script
+downloads it for you; after that, if Firefox is your default browser,
+it's used automatically. Either way your own browser's profile, bookmarks
+and saved logins aren't used or changed: every run starts with a fresh,
+empty browser profile.
+
+## Troubleshooting
+
+- **Google says "This browser or app may not be secure".** Google is
+  stricter with browsers controlled by automation. This has been seen
+  after a mistyped email address; going back and entering the right
+  address cleared it. If it keeps appearing, close the window, run the
+  script again, and try another browser, e.g. `--browser edge`.
+- **"Couldn't start any supported browser".** Install Google Chrome or
+  Microsoft Edge, or run with `--browser chromium` to let the script
+  download its own browser.
+- **The output file has a `_1` at the end.** The usual file was open
+  (e.g. in Excel) while the script ran, so it saved alongside it instead.
+  Close the old file before running to keep a single file.
+- **A combination appears on the Skipped sheet.** It kept failing even
+  after logging in again. Run the script again later; if it's always the
+  same combination, check it by hand on the portal.
+- **Columns or values look wrong / the script can't find things.** RSMS
+  may have changed its page layout. The page assumptions are listed at
+  the top of `activity_points_tracker.py`; please open an issue.
 
 ## Files
 

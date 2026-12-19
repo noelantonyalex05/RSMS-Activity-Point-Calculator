@@ -43,18 +43,27 @@ Excel), in which case a new file with a numeric suffix (e.g.
                              field name encountered across all categories
   - Sheet "Skipped"       - only created if a combo failed after retries
 
+Browser: the Chrome or Edge already on the computer is used, so no
+browser download is needed (your default browser goes first if it's one
+of them). Firefox is used only if you've downloaded Playwright's Firefox
+build. If no installed browser works, Playwright's Chromium is downloaded
+automatically. Override with --browser.
+
 Install once:
-    pip install playwright openpyxl
-    playwright install chromium
-    (if 'playwright' isn't recognized as a command on Windows:
-     python -m playwright install chromium)
+    python -m pip install playwright openpyxl
 
 Run:
     python activity_points_tracker.py
+    python activity_points_tracker.py --browser firefox   (chrome / edge / chromium)
 """
 
+import argparse
 import os
+import platform
 import re
+import shutil
+import subprocess
+import sys
 import time
 
 import openpyxl
@@ -79,6 +88,23 @@ OPTIONS_WAIT_TIMEOUT = 15      # seconds to wait for a <select>'s options to pop
 # reloading doesn't clear that glitch - they go straight to a fresh login.
 MAX_RETRIES_PER_COMBO = 2
 MAX_RELOGIN_ATTEMPTS_PER_COMBO = 3  # fresh-login retries before a stuck combo is skipped
+
+# Browsers the script can drive. "engine" is the Playwright browser type;
+# "launch" holds extra launch() arguments. Chrome and Edge run the copy
+# installed on the computer (via Playwright's "channel" option), so they
+# need no download. Firefox can't be driven that way - Playwright always
+# uses its own patched Firefox build - so it's only picked automatically
+# when Firefox is installed AND that build is already downloaded (see
+# select_browser for when the script downloads a build itself).
+BROWSERS = {
+    "chrome": {"name": "Google Chrome", "engine": "chromium", "launch": {"channel": "chrome"}},
+    "firefox": {"name": "Firefox", "engine": "firefox", "launch": {}},
+    "edge": {"name": "Microsoft Edge", "engine": "chromium", "launch": {"channel": "msedge"}},
+    "chromium": {"name": "Playwright's bundled Chromium", "engine": "chromium", "launch": {}},
+}
+# Tried in this order after the computer's default browser (if supported).
+# Playwright's bundled Chromium is always the last resort.
+BROWSER_FALLBACK_ORDER = ["chrome", "firefox", "edge", "chromium"]
 
 # Keyword -> bucket name, matched case-insensitively against the table's
 # own "Category" column value (e.g. "Professional and Co-curricular").
@@ -595,6 +621,170 @@ def save_workbook(wb, path):
 
 
 # ----------------------------------------------------------------------
+# Browser selection
+# ----------------------------------------------------------------------
+
+def _browser_key_from_text(text):
+    """Map a default-browser identifier (a Windows ProgId / app name, or a
+    Linux .desktop name) to a key in BROWSERS, or None if unsupported."""
+    t = (text or "").lower()
+    if "firefox" in t:
+        return "firefox"
+    if "chrome" in t:          # "ChromeHTML", "google-chrome.desktop"
+        return "chrome"
+    if "edge" in t:            # "MSEdgeHTM", "microsoft-edge.desktop"
+        return "edge"
+    return None
+
+
+def detect_default_browser():
+    """Best-effort lookup of the computer's default web browser, as a key
+    in BROWSERS. Returns None if it can't be determined or isn't one the
+    script supports (macOS isn't checked - the fallback order is used)."""
+    system = platform.system()
+    try:
+        if system == "Windows":
+            import winreg
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\Shell\Associations"
+                r"\UrlAssociations\https\UserChoice",
+            ) as key:
+                prog_id = winreg.QueryValueEx(key, "ProgId")[0]
+            text = prog_id
+            # Store apps have opaque ProgIds like "AppXycpy9...", so also
+            # read the friendly application name registered for it.
+            try:
+                with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT,
+                                    prog_id + r"\Application") as key:
+                    text += " " + winreg.QueryValueEx(key, "ApplicationName")[0]
+            except OSError:
+                pass
+            return _browser_key_from_text(text)
+        if system == "Linux":
+            out = subprocess.run(
+                ["xdg-settings", "get", "default-web-browser"],
+                capture_output=True, text=True, timeout=5,
+            ).stdout
+            return _browser_key_from_text(out)
+    except Exception:
+        pass
+    return None
+
+
+def firefox_installed():
+    """True if Firefox is installed on this computer (regular installs and
+    Microsoft Store installs on Windows, the app on macOS, or `firefox` on
+    the PATH)."""
+    if shutil.which("firefox"):
+        return True
+    candidates = []
+    system = platform.system()
+    if system == "Windows":
+        for env in ("ProgramFiles", "ProgramFiles(x86)"):
+            base = os.environ.get(env)
+            if base:
+                candidates.append(os.path.join(base, "Mozilla Firefox", "firefox.exe"))
+        local = os.environ.get("LOCALAPPDATA")
+        if local:  # Microsoft Store install's launcher alias
+            candidates.append(os.path.join(local, "Microsoft", "WindowsApps", "firefox.exe"))
+    elif system == "Darwin":
+        candidates.append("/Applications/Firefox.app")
+    return any(os.path.exists(c) for c in candidates)
+
+
+def launch_browser(p, browser_key, headless):
+    spec = BROWSERS[browser_key]
+    return getattr(p, spec["engine"]).launch(headless=headless, **spec["launch"])
+
+
+def needs_playwright_download(browser_key):
+    """True for browsers Playwright has to download itself (its Firefox
+    and its bundled Chromium), as opposed to Chrome / Edge, which run the
+    copy already installed on the computer."""
+    return not BROWSERS[browser_key]["launch"].get("channel")
+
+
+def playwright_build_installed(p, engine):
+    """True if Playwright's own build of `engine` has been downloaded."""
+    try:
+        return os.path.exists(getattr(p, engine).executable_path)
+    except Exception:
+        return False
+
+
+def install_playwright_browser(engine):
+    """Download Playwright's build of `engine` (runs `python -m
+    playwright install <engine>`, showing its progress). Returns True on
+    success."""
+    print(f">>> Downloading Playwright's {engine} browser (one-time, "
+          f"may take a few minutes)...")
+    try:
+        result = subprocess.run([sys.executable, "-m", "playwright", "install", engine])
+        return result.returncode == 0
+    except Exception as e:
+        print(f">>> Download failed: {e}")
+        return False
+
+
+def browser_candidates(p, requested=None):
+    """Browsers to try, in order. An explicitly requested browser is the
+    only candidate. Otherwise: the default browser first, then the
+    fallback order. Firefox is left out unless it's installed on the
+    computer AND Playwright's Firefox build is already downloaded - a new
+    user shouldn't have to sit through that download when Chrome or Edge
+    is right there."""
+    if requested:
+        return [requested]
+    order = []
+    default = detect_default_browser()
+    if default:
+        order.append(default)
+    for key in BROWSER_FALLBACK_ORDER:
+        if key not in order:
+            order.append(key)
+    if not (firefox_installed() and playwright_build_installed(p, "firefox")):
+        order = [k for k in order if k != "firefox"]
+    return order
+
+
+def select_browser(p, requested=None):
+    """Pick the browser to use for this run by test-launching each
+    candidate (headless, closed straight away) until one starts, and
+    return its key in BROWSERS.
+
+    A browser Playwright has to download is only downloaded when it's the
+    last option left - i.e. explicitly requested with --browser, or the
+    bundled-Chromium fallback when no installed browser works - so the
+    script fixes that itself instead of stopping with instructions.
+    Raises SystemExit if nothing can be started even then."""
+    failures = []
+    candidates = browser_candidates(p, requested)
+    for idx, key in enumerate(candidates):
+        engine = BROWSERS[key]["engine"]
+        if needs_playwright_download(key) and not playwright_build_installed(p, engine):
+            is_last = idx == len(candidates) - 1
+            if not (is_last and install_playwright_browser(engine)):
+                failures.append((key, "Playwright's copy isn't downloaded"))
+                continue
+        try:
+            launch_browser(p, key, headless=True).close()
+            return key
+        except Exception as e:
+            first_line = str(e).strip().splitlines()[0] if str(e).strip() else repr(e)
+            failures.append((key, first_line))
+
+    lines = [f"  - {BROWSERS[k]['name']}: {msg}" for k, msg in failures]
+    hint = ("Run again without --browser to let the script pick an "
+            "installed browser." if requested else
+            "Install Google Chrome or Microsoft Edge and try again.")
+    raise SystemExit(
+        ">>> Couldn't start any supported browser:\n" + "\n".join(lines) +
+        "\n>>> " + hint
+    )
+
+
+# ----------------------------------------------------------------------
 # Playwright automation
 # ----------------------------------------------------------------------
 
@@ -672,8 +862,8 @@ def scrape_one_combo(page, form_url, class_val, cat_val):
     return header_cells, scraped
 
 
-def login_and_open_form(p):
-    """Launches a visible browser, waits for the user to log in manually
+def login_and_open_form(p, browser_key):
+    """Launches a visible browser (the one picked by select_browser), waits for the user to log in manually
     with Google. Once Home.asp is reached, closes the visible browser window,
     switches to a headless browser running in the background using the saved
     session cookies, opens the Activity Point Form, and confirms both
@@ -685,7 +875,7 @@ def login_and_open_form(p):
     glitch where a combo's dropdowns stop populating - closing the
     browser and logging in fresh is, per the site's usual behavior, what
     clears it."""
-    browser = p.chromium.launch(headless=False)
+    browser = launch_browser(p, browser_key, headless=False)
     try:
         context = browser.new_context()
         page = context.new_page()
@@ -709,7 +899,7 @@ def login_and_open_form(p):
         browser.close()
 
     print(">>> Reached home page. Closing browser window; continuing in background...")
-    browser = p.chromium.launch(headless=True)
+    browser = launch_browser(p, browser_key, headless=True)
     try:
         context = browser.new_context(storage_state=storage)
         page = context.new_page()
@@ -750,7 +940,7 @@ def login_and_open_form(p):
         raise
 
 
-def login_and_open_form_with_retry(p, attempts=2):
+def login_and_open_form_with_retry(p, browser_key, attempts=2):
     """Same as login_and_open_form, but if the dropdowns still don't
     populate right after a completely fresh login (rare, but possible if
     the portal itself is down rather than just this session), tries
@@ -758,7 +948,7 @@ def login_and_open_form_with_retry(p, attempts=2):
     last_error = None
     for attempt in range(1, attempts + 1):
         try:
-            return login_and_open_form(p)
+            return login_and_open_form(p, browser_key)
         except DropdownNotPopulatedError as e:
             last_error = e
             print(f">>> Form dropdowns still empty right after a fresh "
@@ -770,7 +960,22 @@ def login_and_open_form_with_retry(p, attempts=2):
 # Main
 # ----------------------------------------------------------------------
 
+def parse_args():
+    parser = argparse.ArgumentParser(
+        description="Collect your RSMS Activity Point submissions into one Excel report.")
+    parser.add_argument(
+        "--browser",
+        choices=list(BROWSERS),
+        help="Browser to use instead of picking one automatically. "
+             "'firefox' and 'chromium' use Playwright's own copies, which "
+             "are downloaded automatically the first time.",
+    )
+    return parser.parse_args()
+
+
 def main():
+    args = parse_args()
+
     wb = openpyxl.Workbook()
     builder = ExcelBuilder(wb, "ActivityPoints")
     builder.get_col("Class Code")
@@ -780,8 +985,11 @@ def main():
     skipped_rows = []
 
     with sync_playwright() as p:
+        browser_key = select_browser(p, args.browser)
+        print(f">>> Using {BROWSERS[browser_key]['name']}.")
+
         (browser, context, page, form_url, student_name,
-         class_options, category_options) = login_and_open_form_with_retry(p)
+         class_options, category_options) = login_and_open_form_with_retry(p, browser_key)
 
         output_path = resolve_output_path(build_output_filename(student_name))
 
@@ -842,7 +1050,8 @@ def main():
                     pass
 
                 (browser, context, page, form_url, _,
-                 new_class_options, new_category_options) = login_and_open_form_with_retry(p)
+                 new_class_options, new_category_options) = login_and_open_form_with_retry(
+                    p, browser_key)
 
                 # The combo list is fixed at the start of the run so that
                 # resuming never skips or repeats a combo. Just flag it if
