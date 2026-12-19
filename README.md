@@ -133,6 +133,26 @@ it's used automatically. Either way your own browser's profile, bookmarks
 and saved logins aren't used or changed: every run starts with a fresh,
 empty browser profile.
 
+## Troubleshooting
+
+- **Google says "This browser or app may not be secure".** Google is
+  stricter with browsers controlled by automation. This has been seen
+  after a mistyped email address; going back and entering the right
+  address cleared it. If it keeps appearing, close the window, run the
+  script again, and try another browser, e.g. `--browser edge`.
+- **"Couldn't start any supported browser".** Install Google Chrome or
+  Microsoft Edge, or run with `--browser chromium` to let the script
+  download its own browser.
+- **The output file has a `_1` at the end.** The usual file was open
+  (e.g. in Excel) while the script ran, so it saved alongside it instead.
+  Close the old file before running to keep a single file.
+- **A combination appears on the Skipped sheet.** It kept failing even
+  after logging in again. Run the script again later; if it's always the
+  same combination, check it by hand on the portal.
+- **Columns or values look wrong / the script can't find things.** RSMS
+  may have changed its page layout. The page assumptions are listed at
+  the top of `activity_points_tracker.py`; please open an issue.
+
 ## Files
 
 | File                         | Purpose                                   |
