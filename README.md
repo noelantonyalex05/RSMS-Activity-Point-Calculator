@@ -29,7 +29,9 @@ script does that for you and builds a formatted report.
    logging in again, and resumes from that exact combination instead of
    skipping it. This is retried a few times before finally giving up and
    marking the combination as skipped, so a truly broken combination
-   can't stall the whole run.
+   can't stall the whole run. Other, ordinary errors (e.g. a page timing
+   out) get one more try in the same session before the combination is
+   skipped.
 6. Writes everything to an Excel file named after you — read straight off
    the portal as `<Your Name>.xlsx` (e.g. `NOEL_ANTONY_ALEX.xlsx`), falling
    back to `activity_points.xlsx` if your name can't be found on the page:
