@@ -79,16 +79,61 @@ is created instead so the script never crashes over it.
 
 ## Setup
 
-Requires Python 3.8+.
+New to Python? Follow these steps once. They're written for Windows;
+notes for Mac and Linux are at the end.
+
+### 1. Install Python (3.10 or newer)
+
+1. Go to [python.org/downloads](https://www.python.org/downloads/) and
+   click the big **Download Python** button.
+2. Run the installer. On the first screen, **tick "Add python.exe to
+   PATH"** at the bottom — this is easy to miss and is needed for the
+   commands below — then click **Install Now**.
+
+### 2. Download this tool
+
+1. At the top of this GitHub page, click the green **Code** button →
+   **Download ZIP**.
+2. Find the ZIP in your Downloads folder, right-click it → **Extract
+   All…** → **Extract**. You get a folder named
+   `RSMS-Activity-Point-Calculator-main`. You can move it anywhere, e.g.
+   into Documents.
+
+### 3. Open a terminal in that folder
+
+Open the extracted folder in File Explorer (the one that contains
+`activity_points_tracker.py`), click the address bar at the top, type
+`cmd` and press **Enter**. A black Command Prompt window opens, already
+in the right folder.
+
+To check Python is ready, type this and press Enter:
 
 ```
-python -m pip install playwright openpyxl
+python --version
 ```
 
-That's it: no separate browser download is needed. The script uses the
-Google Chrome or Microsoft Edge already on your computer (Edge comes with
-every Windows PC). If neither works, it downloads a browser for you
-automatically the first time.
+It should show `Python 3.10` or higher. If it says *"'python' is not
+recognized"* or opens the Microsoft Store, see
+[Troubleshooting](#troubleshooting).
+
+### 4. Install what the tool needs (one time)
+
+```
+python -m pip install -r requirements.txt
+```
+
+This installs Playwright (which controls the browser) and openpyxl
+(which writes the Excel file). No separate browser download is needed:
+the tool uses the Google Chrome or Microsoft Edge already on your
+computer (Edge comes with every Windows PC). If neither works, it
+downloads a browser for you automatically the first time.
+
+You're set up. From now on, to use the tool you only need step 3 (open a
+terminal in the folder) and the command under [Usage](#usage).
+
+**Mac / Linux:** install Python 3.10+ from python.org or your package
+manager, download and unzip the tool the same way, open a Terminal in
+the folder, and use `python3` instead of `python` in every command.
 
 ## Usage
 
@@ -135,6 +180,16 @@ empty browser profile.
 
 ## Troubleshooting
 
+- **"'python' is not recognized…", or typing `python` opens the
+  Microsoft Store.** Python isn't installed, or "Add python.exe to PATH"
+  wasn't ticked. Run the Python installer again, tick that box (choose
+  **Modify** if it offers, or uninstall and reinstall), then open a *new*
+  Command Prompt. Meanwhile, `py` usually works in place of `python`
+  (e.g. `py activity_points_tracker.py`).
+- **"No matching distribution found for playwright".** Your Python is
+  older than 3.10. Install the latest Python from python.org and try
+  step 4 again.
+
 - **Google says "This browser or app may not be secure".** Google is
   stricter with browsers controlled by automation. This has been seen
   after a mistyped email address; going back and entering the right
@@ -158,6 +213,7 @@ empty browser profile.
 | File                         | Purpose                                   |
 | ----------------------------- | ------------------------------------------ |
 | `activity_points_tracker.py`  | Main script — login, scrape, format, save |
+| `requirements.txt`            | Python packages the script needs          |
 | `README.md`                   | This file                                 |
 
 ## License

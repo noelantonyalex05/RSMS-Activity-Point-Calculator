@@ -49,8 +49,8 @@ of them). Firefox is used only if you've downloaded Playwright's Firefox
 build. If no installed browser works, Playwright's Chromium is downloaded
 automatically. Override with --browser.
 
-Install once:
-    python -m pip install playwright openpyxl
+Install once (Python 3.10+; step-by-step guide in the README):
+    python -m pip install -r requirements.txt
 
 Run:
     python activity_points_tracker.py
