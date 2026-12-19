@@ -14,7 +14,9 @@ script does that for you and builds a formatted report.
 
 ## What it does
 
-1. Opens a real Chrome window and takes you to the RSMS login page.
+1. Opens a browser window (your default browser if it's Chrome, Firefox
+   or Edge, see [Choosing a browser](#choosing-a-browser)) and takes you
+   to the RSMS login page.
 2. Waits for you to log in with Google yourself (this can't and shouldn't
    be automated — no credentials are stored or entered by the script).
 3. Once you land on the student home page, it reads your name off it
@@ -84,18 +86,52 @@ python -m pip install playwright openpyxl
 python -m playwright install chromium
 ```
 
+If you use **Firefox**, also run this once:
+
+```
+python -m playwright install firefox
+```
+
+Playwright can drive the Chrome or Edge already installed on your
+computer, but not your own Firefox: for Firefox it always uses its own
+copy, which this command downloads. Your own Firefox, its profile and
+its saved logins aren't touched. The Chromium download is a fallback for
+computers without Chrome, Edge or Firefox.
+
 ## Usage
 
 ```
 python activity_points_tracker.py
 ```
 
-- A Chrome window opens to the RSMS login page — log in with Google.
+- The console says which browser it picked, and a window of it opens to
+  the RSMS login page — log in with Google.
 - The script waits (no timeout) until you reach the student home page,
   closes the browser window, and takes over in the background automatically.
 - Progress prints to the console as it works through each combination.
 - When it finishes (or if you stop it early), open the generated
   `<Your Name>.xlsx` — the Summary tab is first.
+
+### Choosing a browser
+
+By default the script picks a browser for you:
+
+1. Your computer's **default browser**, if it's Chrome, Firefox or Edge
+   (detected on Windows and Linux; macOS skips this step).
+2. Otherwise the first of **Chrome → Firefox → Edge** that starts.
+   Firefox is only considered if it's installed on your computer.
+3. Otherwise Playwright's bundled **Chromium**.
+
+If Firefox is installed but Playwright's Firefox copy isn't, the script
+says so and moves on to the next browser.
+
+To pick one yourself, pass `--browser`:
+
+```
+python activity_points_tracker.py --browser firefox
+```
+
+Options: `chrome`, `firefox`, `edge`, `chromium`.
 
 ## Files
 
