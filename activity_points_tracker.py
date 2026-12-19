@@ -43,15 +43,14 @@ Excel), in which case a new file with a numeric suffix (e.g.
                              field name encountered across all categories
   - Sheet "Skipped"       - only created if a combo failed after retries
 
-Browser: your default browser is used if it's Chrome, Firefox or Edge;
-otherwise the first of Chrome, Firefox, Edge that starts, then
-Playwright's bundled Chromium. Override with --browser. Firefox needs
-Playwright's own Firefox build (see below).
+Browser: the Chrome or Edge already on the computer is used, so no
+browser download is needed (your default browser goes first if it's one
+of them). Firefox is used only if you've downloaded Playwright's Firefox
+build. If no installed browser works, Playwright's Chromium is downloaded
+automatically. Override with --browser.
 
 Install once:
     python -m pip install playwright openpyxl
-    python -m playwright install chromium    (fallback browser)
-    python -m playwright install firefox     (only if you use Firefox)
 
 Run:
     python activity_points_tracker.py
@@ -64,6 +63,7 @@ import platform
 import re
 import shutil
 import subprocess
+import sys
 import time
 
 import openpyxl
@@ -91,11 +91,11 @@ MAX_RELOGIN_ATTEMPTS_PER_COMBO = 3  # fresh-login retries before a stuck combo i
 
 # Browsers the script can drive. "engine" is the Playwright browser type;
 # "launch" holds extra launch() arguments. Chrome and Edge run the copy
-# installed on the computer (via Playwright's "channel" option). Firefox
-# can't be driven that way - Playwright always uses its own patched
-# Firefox build for it - so it needs `python -m playwright install firefox`
-# once, and is only picked automatically if Firefox is installed on the
-# computer too.
+# installed on the computer (via Playwright's "channel" option), so they
+# need no download. Firefox can't be driven that way - Playwright always
+# uses its own patched Firefox build - so it's only picked automatically
+# when Firefox is installed AND that build is already downloaded (see
+# select_browser for when the script downloads a build itself).
 BROWSERS = {
     "chrome": {"name": "Google Chrome", "engine": "chromium", "launch": {"channel": "chrome"}},
     "firefox": {"name": "Firefox", "engine": "firefox", "launch": {}},
@@ -698,11 +698,42 @@ def launch_browser(p, browser_key, headless):
     return getattr(p, spec["engine"]).launch(headless=headless, **spec["launch"])
 
 
-def browser_candidates(requested=None):
+def needs_playwright_download(browser_key):
+    """True for browsers Playwright has to download itself (its Firefox
+    and its bundled Chromium), as opposed to Chrome / Edge, which run the
+    copy already installed on the computer."""
+    return not BROWSERS[browser_key]["launch"].get("channel")
+
+
+def playwright_build_installed(p, engine):
+    """True if Playwright's own build of `engine` has been downloaded."""
+    try:
+        return os.path.exists(getattr(p, engine).executable_path)
+    except Exception:
+        return False
+
+
+def install_playwright_browser(engine):
+    """Download Playwright's build of `engine` (runs `python -m
+    playwright install <engine>`, showing its progress). Returns True on
+    success."""
+    print(f">>> Downloading Playwright's {engine} browser (one-time, "
+          f"may take a few minutes)...")
+    try:
+        result = subprocess.run([sys.executable, "-m", "playwright", "install", engine])
+        return result.returncode == 0
+    except Exception as e:
+        print(f">>> Download failed: {e}")
+        return False
+
+
+def browser_candidates(p, requested=None):
     """Browsers to try, in order. An explicitly requested browser is the
     only candidate. Otherwise: the default browser first, then the
-    fallback order - with Firefox left out unless it's installed on the
-    computer, since Playwright's own Firefox build can exist without it."""
+    fallback order. Firefox is left out unless it's installed on the
+    computer AND Playwright's Firefox build is already downloaded - a new
+    user shouldn't have to sit through that download when Chrome or Edge
+    is right there."""
     if requested:
         return [requested]
     order = []
@@ -712,35 +743,44 @@ def browser_candidates(requested=None):
     for key in BROWSER_FALLBACK_ORDER:
         if key not in order:
             order.append(key)
-    if not firefox_installed():
+    if not (firefox_installed() and playwright_build_installed(p, "firefox")):
         order = [k for k in order if k != "firefox"]
     return order
 
 
 def select_browser(p, requested=None):
     """Pick the browser to use for this run by test-launching each
-    candidate (headless, closed straight away) until one starts. Returns
-    its key in BROWSERS. Raises SystemExit with install hints if none of
-    them can be launched."""
+    candidate (headless, closed straight away) until one starts, and
+    return its key in BROWSERS.
+
+    A browser Playwright has to download is only downloaded when it's the
+    last option left - i.e. explicitly requested with --browser, or the
+    bundled-Chromium fallback when no installed browser works - so the
+    script fixes that itself instead of stopping with instructions.
+    Raises SystemExit if nothing can be started even then."""
     failures = []
-    candidates = browser_candidates(requested)
+    candidates = browser_candidates(p, requested)
     for idx, key in enumerate(candidates):
+        engine = BROWSERS[key]["engine"]
+        if needs_playwright_download(key) and not playwright_build_installed(p, engine):
+            is_last = idx == len(candidates) - 1
+            if not (is_last and install_playwright_browser(engine)):
+                failures.append((key, "Playwright's copy isn't downloaded"))
+                continue
         try:
             launch_browser(p, key, headless=True).close()
             return key
         except Exception as e:
             first_line = str(e).strip().splitlines()[0] if str(e).strip() else repr(e)
             failures.append((key, first_line))
-            if BROWSERS[key]["engine"] == "firefox" and "playwright install" in str(e):
-                more = " Trying the next browser..." if idx < len(candidates) - 1 else ""
-                print(">>> Playwright's Firefox build isn't installed. Run "
-                      "`python -m playwright install firefox` to use Firefox." + more)
 
     lines = [f"  - {BROWSERS[k]['name']}: {msg}" for k, msg in failures]
+    hint = ("Run again without --browser to let the script pick an "
+            "installed browser." if requested else
+            "Install Google Chrome or Microsoft Edge and try again.")
     raise SystemExit(
         ">>> Couldn't start any supported browser:\n" + "\n".join(lines) +
-        "\n>>> Install Google Chrome or Microsoft Edge, or run "
-        "`python -m playwright install chromium` (or `firefox`), then try again."
+        "\n>>> " + hint
     )
 
 
@@ -926,10 +966,9 @@ def parse_args():
     parser.add_argument(
         "--browser",
         choices=list(BROWSERS),
-        help="Browser to use instead of picking one automatically. By "
-             "default your default browser is used if it's Chrome, Firefox "
-             "or Edge; otherwise the first of Chrome, Firefox, Edge that "
-             "starts, then Playwright's bundled Chromium.",
+        help="Browser to use instead of picking one automatically. "
+             "'firefox' and 'chromium' use Playwright's own copies, which "
+             "are downloaded automatically the first time.",
     )
     return parser.parse_args()
 
